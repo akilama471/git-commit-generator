@@ -35,6 +35,7 @@ class App(ctk.CTk):
     COLOR_TEAL = ("#0D9488", "#14B8A6")
     COLOR_TEAL_HOVER = ("#0F766E", "#2DD4BF")
     COLOR_DANGER = ("#DC2626", "#EF4444")
+    COLOR_DANGER_HOVER = ("#B91C1C", "#F87171")
     COLOR_CARD_BG = ("#F3F4F6", "#1E2026")
     COLOR_INNER_BG = ("#E5E7EB", "#181A1F")
     COLOR_BORDER = ("#D1D5DB", "#2D3139")
@@ -54,14 +55,18 @@ class App(ctk.CTk):
         self.show_api_key: bool = False
         self.show_github_token: bool = False
         self.selected_diff_file: Optional[str] = None
+        self.selected_commit_hash: Optional[str] = None
 
         # Async request sequence guards & UI caches
         self._status_req_id: int = 0
         self._diff_req_id: int = 0
         self._diff_text_req_id: int = 0
+        self._history_req_id: int = 0
+        self._history_detail_req_id: int = 0
         self._repos_view_req_id: int = 0
         self._latest_status_summary: Optional[Dict] = None
         self._file_row_widgets: Dict[str, ctk.CTkFrame] = {}
+        self._commit_row_widgets: Dict[str, ctk.CTkFrame] = {}
         self._repo_row_widgets: Dict[str, ctk.CTkButton] = {}
         self._repo_status_labels: Dict[str, ctk.CTkLabel] = {}
         self._repo_display_map: Dict[str, str] = {}
@@ -133,6 +138,8 @@ class App(ctk.CTk):
         self.refresh_git_status()
         if self.current_view == "Diff" and self.project_path:
             self._refresh_diff_view()
+        elif self.current_view == "History" and self.project_path:
+            self._refresh_history_view()
         elif self.current_view == "Repositories":
             self._refresh_repositories_view()
 
@@ -166,7 +173,7 @@ class App(ctk.CTk):
         )
         self.sidebar.grid(row=0, column=0, sticky="nsew")
         self.sidebar.grid_columnconfigure(0, weight=1)
-        self.sidebar.grid_rowconfigure(7, weight=1)  # repo switcher list expands
+        self.sidebar.grid_rowconfigure(8, weight=1)  # repo switcher list expands
 
         # App Brand Header
         brand_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
@@ -191,7 +198,7 @@ class App(ctk.CTk):
 
         brand_sub = ctk.CTkLabel(
             title_text_frame,
-            text="v1.4 • Multi-Repo",
+            text="v1.5 • Git Workflow",
             font=ctk.CTkFont(family=self.FONT_FAMILY, size=10),
             text_color=self.COLOR_TEXT_MUTED,
         )
@@ -209,6 +216,7 @@ class App(ctk.CTk):
         nav_items = [
             ("Generator", "⚡  Generator"),
             ("Diff", "📁  Changes & Diff"),
+            ("History", "📜  History"),
             ("Repositories", "🗂️  Repositories"),
             ("Settings", "⚙️  Settings"),
         ]
@@ -231,7 +239,7 @@ class App(ctk.CTk):
 
         # Sidebar Quick Repositories Switcher
         repos_header = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        repos_header.grid(row=6, column=0, sticky="ew", padx=12, pady=(12, 4))
+        repos_header.grid(row=7, column=0, sticky="ew", padx=12, pady=(12, 4))
 
         ctk.CTkLabel(
             repos_header,
@@ -259,11 +267,11 @@ class App(ctk.CTk):
             corner_radius=6,
             height=130,
         )
-        self.sidebar_repo_scroll.grid(row=7, column=0, sticky="nsew", padx=8, pady=(0, 6))
+        self.sidebar_repo_scroll.grid(row=8, column=0, sticky="nsew", padx=8, pady=(0, 6))
 
         # Bottom section in sidebar
         bottom_frame = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        bottom_frame.grid(row=8, column=0, sticky="sew", padx=12, pady=12)
+        bottom_frame.grid(row=9, column=0, sticky="sew", padx=12, pady=12)
 
         # Active Model Pill Badge in Left Navigation Panel
         model_pill_frame = ctk.CTkFrame(
@@ -315,6 +323,7 @@ class App(ctk.CTk):
         self.views = {
             "Generator": self._build_generator_view(),
             "Diff": self._build_diff_view(),
+            "History": self._build_history_view(),
             "Repositories": self._build_repositories_view(),
             "Settings": self._build_settings_view(),
         }
@@ -349,6 +358,8 @@ class App(ctk.CTk):
 
         if view_name == "Diff" and self.project_path:
             self._refresh_diff_view()
+        elif view_name == "History" and self.project_path:
+            self._refresh_history_view()
         elif view_name == "Repositories":
             self._refresh_repositories_view()
 
@@ -487,8 +498,21 @@ class App(ctk.CTk):
         )
         self.unstaged_badge.pack(side="left", padx=(0, 6))
 
-        self.unpushed_badge = self._create_badge(self.badge_strip, "↑ 0 unpushed", "#6B7280")
+        self.unpushed_badge = self._create_badge(
+            self.badge_strip,
+            "↑ 0 unpushed",
+            "#6B7280",
+            on_click=lambda: self.show_view("History"),
+        )
         self.unpushed_badge.pack(side="left", padx=(0, 6))
+
+        self.stash_badge = self._create_badge(
+            self.badge_strip,
+            "📦 0 stashed",
+            "#6B7280",
+            on_click=lambda: self.show_view("Diff"),
+        )
+        self.stash_badge.pack(side="left", padx=(0, 6))
 
         self.repo_switcher_menu = ctk.CTkOptionMenu(
             self.badge_strip,
@@ -749,7 +773,32 @@ class App(ctk.CTk):
             font=ctk.CTkFont(family=self.FONT_FAMILY, size=11),
             width=85,
         )
-        self.auto_push_cb.pack(side="left")
+        self.auto_push_cb.pack(side="left", padx=(0, 8))
+
+        self.amend_var = ctk.BooleanVar(value=False)
+        self.amend_cb = ctk.CTkCheckBox(
+            action_inner,
+            text="Amend last",
+            variable=self.amend_var,
+            font=ctk.CTkFont(family=self.FONT_FAMILY, size=11),
+            width=92,
+            command=self._on_amend_toggle,
+        )
+        self.amend_cb.pack(side="left")
+
+        self.undo_commit_btn = ctk.CTkButton(
+            action_inner,
+            text="↩️ Undo",
+            height=34,
+            width=72,
+            corner_radius=8,
+            font=ctk.CTkFont(family=self.FONT_FAMILY, size=11, weight="bold"),
+            fg_color=("gray75", "#2C313C"),
+            hover_color=("gray65", "#3A4150"),
+            text_color=("gray15", "gray90"),
+            command=self.undo_last_commit_async,
+        )
+        self.undo_commit_btn.pack(side="right")
 
         # Real-time Status Indicator Bar
         status_bar = ctk.CTkFrame(action_card, fg_color="transparent")
@@ -817,7 +866,7 @@ class App(ctk.CTk):
 
         ctk.CTkLabel(
             diff_header_inner,
-            text="📁 Changes & Selective Staging",
+            text="📁 Changes & Diff",
             font=ctk.CTkFont(family=self.FONT_FAMILY, size=13, weight="bold"),
         ).pack(side="left")
 
@@ -827,7 +876,7 @@ class App(ctk.CTk):
         ctk.CTkButton(
             diff_actions,
             text="+ Stage All",
-            width=75,
+            width=70,
             height=28,
             corner_radius=6,
             font=ctk.CTkFont(family=self.FONT_FAMILY, size=11),
@@ -836,8 +885,8 @@ class App(ctk.CTk):
 
         ctk.CTkButton(
             diff_actions,
-            text="- Unstage All",
-            width=85,
+            text="- Unstage",
+            width=68,
             height=28,
             corner_radius=6,
             fg_color=("gray75", "#2C313C"),
@@ -849,8 +898,46 @@ class App(ctk.CTk):
 
         ctk.CTkButton(
             diff_actions,
+            text="📦 Stash",
+            width=64,
+            height=28,
+            corner_radius=6,
+            fg_color=("gray75", "#2C313C"),
+            hover_color=("gray65", "#3A4150"),
+            text_color=("gray10", "gray95"),
+            font=ctk.CTkFont(family=self.FONT_FAMILY, size=11),
+            command=self.stash_changes_async,
+        ).pack(side="left", padx=2)
+
+        ctk.CTkButton(
+            diff_actions,
+            text="📤 Pop",
+            width=54,
+            height=28,
+            corner_radius=6,
+            fg_color=("gray75", "#2C313C"),
+            hover_color=("gray65", "#3A4150"),
+            text_color=("gray10", "gray95"),
+            font=ctk.CTkFont(family=self.FONT_FAMILY, size=11),
+            command=self.pop_stash_async,
+        ).pack(side="left", padx=2)
+
+        ctk.CTkButton(
+            diff_actions,
+            text="🗑️ Discard All",
+            width=82,
+            height=28,
+            corner_radius=6,
+            fg_color=self.COLOR_DANGER,
+            hover_color=self.COLOR_DANGER_HOVER,
+            font=ctk.CTkFont(family=self.FONT_FAMILY, size=11, weight="bold"),
+            command=self.discard_all_changes_ui,
+        ).pack(side="left", padx=2)
+
+        ctk.CTkButton(
+            diff_actions,
             text="📥 Pull",
-            width=60,
+            width=56,
             height=28,
             corner_radius=6,
             fg_color=self.COLOR_TEAL,
@@ -862,7 +949,7 @@ class App(ctk.CTk):
         ctk.CTkButton(
             diff_actions,
             text="🚀 Push",
-            width=65,
+            width=60,
             height=28,
             corner_radius=6,
             fg_color=self.COLOR_PURPLE,
@@ -873,8 +960,8 @@ class App(ctk.CTk):
 
         ctk.CTkButton(
             diff_actions,
-            text="🔄 Refresh",
-            width=70,
+            text="🔄",
+            width=32,
             height=28,
             corner_radius=6,
             fg_color="transparent",
@@ -1056,6 +1143,20 @@ class App(ctk.CTk):
             )
             tag_lbl.pack(side="left")
 
+            discard_btn = ctk.CTkButton(
+                row_frame,
+                text="🗑️",
+                width=24,
+                height=22,
+                corner_radius=4,
+                fg_color="transparent",
+                hover_color=("gray80", "#3B1E24"),
+                text_color=self.COLOR_DANGER,
+                font=ctk.CTkFont(family=self.FONT_FAMILY, size=10),
+                command=lambda fp=file_path: self.discard_single_file_ui(fp),
+            )
+            discard_btn.pack(side="right", padx=(2, 4))
+
             file_btn = ctk.CTkButton(
                 row_frame,
                 text=file_path,
@@ -1067,7 +1168,7 @@ class App(ctk.CTk):
                 font=ctk.CTkFont(family=self.FONT_FAMILY, size=10),
                 command=lambda fp=file_path: self._select_file_for_diff(fp),
             )
-            file_btn.pack(side="left", fill="x", expand=True, padx=(2, 6))
+            file_btn.pack(side="left", fill="x", expand=True, padx=(2, 2))
 
         if total_files > self.MAX_FILE_ROWS:
             more_lbl = ctk.CTkLabel(
@@ -1182,6 +1283,343 @@ class App(ctk.CTk):
             return
         self.diff_textbox.delete("1.0", "end")
         self.diff_textbox.insert("1.0", diff_text)
+
+    def _run_git_workflow_action(
+        self, pending_text: str, worker_fn, success_prefix: str, error_title: str, on_done=None
+    ):
+        """Run a repository Git workflow action asynchronously and refresh active views."""
+        if not self.project_path:
+            messagebox.showwarning("Project Required", "Please select a project folder first.")
+            return
+        path = self.project_path
+        self.status_label.configure(text=pending_text, text_color="#3B82F6")
+
+        def _worker():
+            ok, msg = worker_fn(path)
+            self._post_ui(lambda: _complete(ok, msg))
+
+        def _complete(ok: bool, msg: str):
+            if ok:
+                if on_done:
+                    on_done()
+                self.status_label.configure(
+                    text=f"✓ {success_prefix}",
+                    text_color=self.COLOR_SUCCESS[1],
+                )
+                self.refresh_git_status()
+                if self.current_view == "Diff":
+                    self._refresh_diff_view()
+                elif self.current_view == "History":
+                    self._refresh_history_view()
+            else:
+                self.status_label.configure(text=f"❌ {error_title}", text_color=self.COLOR_DANGER[1])
+                messagebox.showerror(error_title, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def discard_single_file_ui(self, file_path: str, confirm: bool = True):
+        if not self.project_path:
+            return
+        if confirm and not messagebox.askyesno(
+            "Discard File Changes",
+            f"Discard all uncommitted changes in '{file_path}'?\n\nThis cannot be undone.",
+        ):
+            return
+
+        def _clear_selection():
+            if self.selected_diff_file == file_path:
+                self.selected_diff_file = None
+
+        self._run_git_workflow_action(
+            pending_text=f"⏳ Discarding changes in {file_path}...",
+            worker_fn=lambda p: GitService.discard_file_changes(file_path, p),
+            success_prefix=f"Discarded changes: {file_path}",
+            error_title="Discard Failed",
+            on_done=_clear_selection,
+        )
+
+    def discard_all_changes_ui(self, confirm: bool = True):
+        if not self.project_path:
+            return
+        if confirm and not messagebox.askyesno(
+            "Discard All Changes",
+            "Reset HEAD and remove all untracked files in this repository?\n\nAll uncommitted work will be permanently lost.",
+        ):
+            return
+
+        def _clear_selection():
+            self.selected_diff_file = None
+
+        self._run_git_workflow_action(
+            pending_text="⏳ Discarding all uncommitted changes...",
+            worker_fn=GitService.discard_all_changes,
+            success_prefix="Discarded all uncommitted changes",
+            error_title="Discard Failed",
+            on_done=_clear_selection,
+        )
+
+    def stash_changes_async(self, message: Optional[str] = None):
+        def _clear_selection():
+            self.selected_diff_file = None
+
+        self._run_git_workflow_action(
+            pending_text="⏳ Stashing uncommitted changes...",
+            worker_fn=lambda p: GitService.stash_changes(p, message=message),
+            success_prefix="Changes stashed",
+            error_title="Stash Failed",
+            on_done=_clear_selection,
+        )
+
+    def pop_stash_async(self):
+        self._run_git_workflow_action(
+            pending_text="⏳ Restoring latest stash...",
+            worker_fn=GitService.pop_stash,
+            success_prefix="Restored stashed changes",
+            error_title="Stash Pop Failed",
+        )
+
+    # -------------------------------------------------------------------------
+    # 2b. Commit History View
+    # -------------------------------------------------------------------------
+    def _build_history_view(self) -> ctk.CTkFrame:
+        view = ctk.CTkFrame(self.main_container, fg_color="transparent")
+        view.grid_rowconfigure(1, weight=1)
+        view.grid_columnconfigure(0, weight=1)
+
+        header_card = ctk.CTkFrame(
+            view,
+            fg_color=self.COLOR_CARD_BG,
+            corner_radius=10,
+            border_width=1,
+            border_color=self.COLOR_BORDER,
+        )
+        header_card.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+
+        header_inner = ctk.CTkFrame(header_card, fg_color="transparent")
+        header_inner.pack(fill="x", padx=12, pady=8)
+
+        ctk.CTkLabel(
+            header_inner,
+            text="📜 Commit History",
+            font=ctk.CTkFont(family=self.FONT_FAMILY, size=13, weight="bold"),
+        ).pack(side="left")
+
+        self.history_count_label = ctk.CTkLabel(
+            header_inner,
+            text="0 commit(s)",
+            font=ctk.CTkFont(family=self.FONT_FAMILY, size=11),
+            text_color=self.COLOR_TEXT_MUTED,
+        )
+        self.history_count_label.pack(side="left", padx=(10, 0))
+
+        history_actions = ctk.CTkFrame(header_inner, fg_color="transparent")
+        history_actions.pack(side="right")
+
+        ctk.CTkButton(
+            history_actions,
+            text="↩️ Undo Last Commit",
+            width=130,
+            height=28,
+            corner_radius=6,
+            fg_color=("gray75", "#2C313C"),
+            hover_color=("gray65", "#3A4150"),
+            text_color=("gray10", "gray95"),
+            font=ctk.CTkFont(family=self.FONT_FAMILY, size=11, weight="bold"),
+            command=self.undo_last_commit_async,
+        ).pack(side="left", padx=3)
+
+        ctk.CTkButton(
+            history_actions,
+            text="🔄 Refresh",
+            width=75,
+            height=28,
+            corner_radius=6,
+            fg_color="transparent",
+            hover_color=("gray85", "#2C313C"),
+            text_color=("gray20", "gray85"),
+            font=ctk.CTkFont(family=self.FONT_FAMILY, size=11),
+            command=self._refresh_history_view,
+        ).pack(side="left", padx=3)
+
+        split_card = ctk.CTkFrame(view, fg_color="transparent")
+        split_card.grid(row=1, column=0, sticky="nsew")
+        split_card.grid_rowconfigure(0, weight=1)
+        split_card.grid_columnconfigure(0, weight=4)
+        split_card.grid_columnconfigure(1, weight=6)
+
+        left_panel = ctk.CTkFrame(
+            split_card,
+            fg_color=self.COLOR_CARD_BG,
+            corner_radius=10,
+            border_width=1,
+            border_color=self.COLOR_BORDER,
+        )
+        left_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        left_panel.grid_rowconfigure(1, weight=1)
+        left_panel.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            left_panel,
+            text="Recent Commits",
+            font=ctk.CTkFont(family=self.FONT_FAMILY, size=11, weight="bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 4))
+
+        self.history_list_frame = ctk.CTkScrollableFrame(
+            left_panel,
+            fg_color="transparent",
+            corner_radius=0,
+        )
+        self.history_list_frame.grid(row=1, column=0, sticky="nsew", padx=4, pady=4)
+
+        right_panel = ctk.CTkFrame(
+            split_card,
+            fg_color=self.COLOR_CARD_BG,
+            corner_radius=10,
+            border_width=1,
+            border_color=self.COLOR_BORDER,
+        )
+        right_panel.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        right_panel.grid_rowconfigure(1, weight=1)
+        right_panel.grid_columnconfigure(0, weight=1)
+
+        self.history_detail_title = ctk.CTkLabel(
+            right_panel,
+            text="Commit Details",
+            font=ctk.CTkFont(family=self.FONT_FAMILY, size=11, weight="bold"),
+            anchor="w",
+        )
+        self.history_detail_title.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 4))
+
+        self.history_detail_textbox = ctk.CTkTextbox(
+            right_panel,
+            corner_radius=6,
+            font=ctk.CTkFont(family=self.MONO_FONT, size=11),
+            wrap="none",
+        )
+        self.history_detail_textbox.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        self.history_detail_textbox.insert("1.0", "Select a commit on the left to inspect its diff.")
+
+        return view
+
+    def _refresh_history_view(self):
+        if not self.project_path:
+            self._render_history_list([])
+            self.history_detail_textbox.delete("1.0", "end")
+            self.history_detail_textbox.insert("1.0", "No Git repository selected.")
+            return
+
+        self._history_req_id += 1
+        req_id = self._history_req_id
+        path = self.project_path
+
+        def _worker():
+            commits = GitService.get_commit_history(path, limit=50)
+            self._post_ui(lambda: self._on_history_loaded(req_id, commits))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_history_loaded(self, req_id: int, commits: List[Dict]):
+        if req_id != self._history_req_id:
+            return
+        self._render_history_list(commits)
+        if commits:
+            hashes = {c["hash"] for c in commits}
+            target = (
+                self.selected_commit_hash
+                if self.selected_commit_hash in hashes
+                else commits[0]["hash"]
+            )
+            self._select_commit_for_details(target)
+        else:
+            self.selected_commit_hash = None
+            self.history_detail_title.configure(text="Commit Details")
+            self.history_detail_textbox.delete("1.0", "end")
+            self.history_detail_textbox.insert("1.0", "No commits found in this repository yet.")
+
+    def _render_history_list(self, commits: List[Dict]):
+        for widget in self.history_list_frame.winfo_children():
+            widget.destroy()
+        self._commit_row_widgets.clear()
+        self.history_count_label.configure(text=f"{len(commits)} commit(s)")
+
+        if not commits:
+            ctk.CTkLabel(
+                self.history_list_frame,
+                text="No commits to display.",
+                font=ctk.CTkFont(family=self.FONT_FAMILY, size=11),
+                text_color=self.COLOR_TEXT_MUTED,
+            ).pack(pady=30)
+            return
+
+        for item in commits:
+            full_hash = item["hash"]
+            short_hash = item["short_hash"]
+            subject = item["subject"]
+            author = item["author"]
+            date_str = item["date"]
+
+            row_frame = ctk.CTkFrame(
+                self.history_list_frame,
+                fg_color=self.COLOR_INNER_BG if full_hash == self.selected_commit_hash else "transparent",
+                corner_radius=6,
+            )
+            row_frame.pack(fill="x", pady=2, padx=2)
+            self._commit_row_widgets[full_hash] = row_frame
+
+            short_subj = subject if len(subject) <= 46 else subject[:43] + "..."
+            btn = ctk.CTkButton(
+                row_frame,
+                text=f"[{short_hash}] {short_subj}\n{author} • {date_str}",
+                anchor="w",
+                height=38,
+                fg_color="transparent",
+                hover_color=("gray80", "#2C313C"),
+                text_color=("gray15", "gray90"),
+                font=ctk.CTkFont(family=self.FONT_FAMILY, size=10),
+                command=lambda h=full_hash: self._select_commit_for_details(h),
+            )
+            btn.pack(fill="x", padx=2, pady=1)
+
+    def _select_commit_for_details(self, commit_hash: str):
+        old_hash = self.selected_commit_hash
+        self.selected_commit_hash = commit_hash
+
+        if old_hash and old_hash in self._commit_row_widgets:
+            w = self._commit_row_widgets[old_hash]
+            if w.winfo_exists():
+                w.configure(fg_color="transparent")
+        if commit_hash in self._commit_row_widgets:
+            w = self._commit_row_widgets[commit_hash]
+            if w.winfo_exists():
+                w.configure(fg_color=self.COLOR_INNER_BG)
+
+        self._update_history_detail_textbox(commit_hash)
+
+    def _update_history_detail_textbox(self, commit_hash: str):
+        if not self.project_path or not commit_hash:
+            return
+        self._history_detail_req_id += 1
+        req_id = self._history_detail_req_id
+        path = self.project_path
+        self.history_detail_title.configure(text=f"Commit Details: {commit_hash[:8]}")
+
+        def _worker():
+            details = GitService.get_commit_details(path, commit_hash)
+            if len(details) > self.MAX_DIFF_PREVIEW_CHARS:
+                details = (
+                    details[: self.MAX_DIFF_PREVIEW_CHARS]
+                    + "\n\n... [Commit diff truncated at 40,000 chars for UI performance]"
+                )
+            self._post_ui(lambda: self._apply_history_detail_textbox(req_id, details))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_history_detail_textbox(self, req_id: int, details: str):
+        if req_id != self._history_detail_req_id:
+            return
+        self.history_detail_textbox.delete("1.0", "end")
+        self.history_detail_textbox.insert("1.0", details)
 
     # -------------------------------------------------------------------------
     # 3. Repositories Manager View & Multi-Repo Switcher Helpers
@@ -1373,17 +1811,20 @@ class App(ctk.CTk):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _show_branch_menu(self, repo_path: str, branches: List[str], current_branch: str):
-        if not branches:
-            self.status_label.configure(text="⚠️ No local branches found", text_color=self.COLOR_TEXT_MUTED)
-            return
-
         menu = tk.Menu(self, tearoff=0)
-        for branch in branches:
-            label = f"✓ {branch}" if branch == current_branch else f"   {branch}"
-            menu.add_command(
-                label=label,
-                command=lambda b=branch: self._checkout_branch_async(repo_path, b),
-            )
+        if branches:
+            for branch in branches:
+                label = f"✓ {branch}" if branch == current_branch else f"   {branch}"
+                menu.add_command(
+                    label=label,
+                    command=lambda b=branch: self._checkout_branch_async(repo_path, b),
+                )
+            menu.add_separator()
+
+        menu.add_command(
+            label="➕ Create New Branch...",
+            command=lambda: self._prompt_create_branch(repo_path),
+        )
 
         x = self.branch_badge.winfo_rootx()
         y = self.branch_badge.winfo_rooty() + self.branch_badge.winfo_height() + 2
@@ -1391,6 +1832,39 @@ class App(ctk.CTk):
             menu.tk_popup(x, y)
         finally:
             menu.grab_release()
+
+    def _prompt_create_branch(self, repo_path: str):
+        dialog = ctk.CTkInputDialog(
+            title="Create New Branch",
+            text="Enter new branch name (branches from current HEAD):",
+        )
+        branch_name = dialog.get_input()
+        if branch_name and branch_name.strip():
+            self._create_branch_async(repo_path, branch_name.strip())
+
+    def _create_branch_async(self, repo_path: str, branch_name: str):
+        self.status_label.configure(text=f"⏳ Creating branch '{branch_name}'...", text_color="#3B82F6")
+
+        def _worker():
+            ok, msg = GitService.create_branch(repo_path, branch_name, checkout=True)
+            self._post_ui(lambda: self._on_create_branch_complete(ok, branch_name, msg))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_create_branch_complete(self, ok: bool, branch_name: str, msg: str):
+        if ok:
+            self.status_label.configure(
+                text=f"✓ Created & switched to '{branch_name}'",
+                text_color=self.COLOR_SUCCESS[1],
+            )
+            self.refresh_git_status()
+            if self.current_view == "Diff":
+                self._refresh_diff_view()
+            elif self.current_view == "History":
+                self._refresh_history_view()
+        else:
+            self.status_label.configure(text="❌ Branch creation failed", text_color=self.COLOR_DANGER[1])
+            messagebox.showerror("Create Branch Failed", msg)
 
     def _checkout_branch_async(self, repo_path: str, branch_name: str):
         self.status_label.configure(text=f"⏳ Switching to branch '{branch_name}'...", text_color="#3B82F6")
@@ -1407,6 +1881,8 @@ class App(ctk.CTk):
             self.refresh_git_status()
             if self.current_view == "Diff":
                 self._refresh_diff_view()
+            elif self.current_view == "History":
+                self._refresh_history_view()
         else:
             self.status_label.configure(text="❌ Branch switch failed", text_color=self.COLOR_DANGER[1])
             messagebox.showerror("Branch Checkout Failed", msg)
@@ -2148,6 +2624,7 @@ class App(ctk.CTk):
         norm_root = ConfigManager._normalize_repo_path(repo_root)
         self.project_path = norm_root
         self.selected_diff_file = None
+        self.selected_commit_hash = None
         self.project_entry.delete(0, "end")
         self.project_entry.insert(0, norm_root)
 
@@ -2170,6 +2647,8 @@ class App(ctk.CTk):
         self.refresh_git_status()
         if self.current_view == "Diff":
             self._refresh_diff_view()
+        elif self.current_view == "History":
+            self._refresh_history_view()
         elif self.current_view == "Repositories":
             self._refresh_repositories_view()
 
@@ -2197,6 +2676,7 @@ class App(ctk.CTk):
             self._set_badge_text(self.staged_badge, "● 0 staged", "#6B7280")
             self._set_badge_text(self.unstaged_badge, "● 0 modified", "#6B7280")
             self._set_badge_text(self.unpushed_badge, "↑ 0 unpushed", "#6B7280")
+            self._set_badge_text(self.stash_badge, "📦 0 stashed", "#6B7280")
             return
 
         branch = summary.get("branch", "unknown")
@@ -2204,6 +2684,7 @@ class App(ctk.CTk):
         unstaged_count = len(summary.get("unstaged_files", []))
         untracked_count = len(summary.get("untracked_files", []))
         unpushed_count = summary.get("unpushed_count", 0)
+        stash_count = summary.get("stash_count", 0)
         pending_count = unstaged_count + untracked_count
 
         self._set_badge_text(self.branch_badge, f"🌿 {branch}", "#3B82F6")
@@ -2221,6 +2702,11 @@ class App(ctk.CTk):
             self.unpushed_badge,
             f"↑ {unpushed_count} unpushed",
             self.COLOR_PURPLE[1] if unpushed_count > 0 else "#6B7280",
+        )
+        self._set_badge_text(
+            self.stash_badge,
+            f"📦 {stash_count} stashed",
+            "#F59E0B" if stash_count > 0 else "#6B7280",
         )
 
         status_txt = f"● Ready • {staged_count} staged"
@@ -2341,8 +2827,67 @@ class App(ctk.CTk):
         self.status_label.configure(text="✓ Commit message generated", text_color=self.COLOR_SUCCESS[1])
 
     # -------------------------------------------------------------------------
-    # Commit Execution
+    # Commit Execution, Amend & Undo
     # -------------------------------------------------------------------------
+    def _on_amend_toggle(self):
+        if not self.amend_var.get() or not self.project_path:
+            return
+        if self.commit_text.get("1.0", "end-1c").strip():
+            return
+        path = self.project_path
+
+        def _worker():
+            last_msg = GitService.get_last_commit_message(path)
+            if last_msg:
+                self._post_ui(lambda: self._fill_amend_message(last_msg))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _fill_amend_message(self, last_msg: str):
+        if self.amend_var.get() and not self.commit_text.get("1.0", "end-1c").strip():
+            self.commit_text.insert("1.0", last_msg)
+            self._on_text_change()
+
+    def undo_last_commit_async(self, confirm: bool = True):
+        project = (self.project_entry.get() or "").strip() or self.project_path
+        if not project:
+            messagebox.showwarning("Project Required", "Please select a project folder.")
+            return
+        if confirm and not messagebox.askyesno(
+            "Undo Last Commit",
+            "Soft-reset the most recent commit (HEAD~1) and return its changes to Staged?",
+        ):
+            return
+
+        self.status_label.configure(text="⏳ Undoing last commit...", text_color="#3B82F6")
+        self.undo_commit_btn.configure(state="disabled")
+
+        def _worker():
+            ok, msg, last_msg = GitService.undo_last_commit(project)
+            self._post_ui(lambda: self._on_undo_commit_complete(ok, msg, last_msg))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_undo_commit_complete(self, ok: bool, msg: str, last_msg: str):
+        self.undo_commit_btn.configure(state="normal")
+        if ok:
+            if last_msg and not self.commit_text.get("1.0", "end-1c").strip():
+                self.commit_text.insert("1.0", last_msg)
+                self._on_text_change()
+            self.selected_commit_hash = None
+            self.refresh_git_status()
+            if self.current_view == "Diff":
+                self._refresh_diff_view()
+            elif self.current_view == "History":
+                self._refresh_history_view()
+            self.status_label.configure(
+                text="✓ Last commit undone (changes returned to staged)",
+                text_color=self.COLOR_SUCCESS[1],
+            )
+        else:
+            self.status_label.configure(text="❌ Undo commit failed", text_color=self.COLOR_DANGER[1])
+            messagebox.showerror("Undo Commit Failed", msg)
+
     def create_commit(self):
         if self.create_button.cget("state") == "disabled":
             return
@@ -2362,12 +2907,16 @@ class App(ctk.CTk):
         if status_code != 200:
             return
 
-        self.status_label.configure(text="⏳ Creating commit...", text_color="#3B82F6")
+        amend = self.amend_var.get()
+        self.status_label.configure(
+            text="⏳ Amending last commit..." if amend else "⏳ Creating commit...",
+            text_color="#3B82F6",
+        )
         self.create_button.configure(state="disabled")
 
         def _worker():
             success, details = GitService.commit_with_message_detailed(
-                message, project, commit_datetime
+                message, project, commit_datetime, amend=amend
             )
             self._post_ui(lambda: self._on_commit_complete(success, details))
 
@@ -2376,6 +2925,7 @@ class App(ctk.CTk):
     def _on_commit_complete(self, success: bool, details: str):
         self.create_button.configure(state="normal")
         if success:
+            self.amend_var.set(False)
             self.commit_text.delete("1.0", "end")
             self.generated_options = []
             self._render_option_pills()
@@ -2383,6 +2933,8 @@ class App(ctk.CTk):
             self.refresh_git_status()
             if self.current_view == "Diff":
                 self._refresh_diff_view()
+            elif self.current_view == "History":
+                self._refresh_history_view()
 
             self.status_label.configure(
                 text="✓ Commit created successfully!",

@@ -1,6 +1,7 @@
 import datetime
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -302,9 +303,12 @@ class GitService:
 
     @staticmethod
     def commit_with_message_detailed(
-        message: str, repo_path: Optional[str] = None, commit_datetime: Optional[str] = None
+        message: str,
+        repo_path: Optional[str] = None,
+        commit_datetime: Optional[str] = None,
+        amend: bool = False,
     ) -> Tuple[bool, str]:
-        """Commit with the given message and return (success, details)."""
+        """Commit (or amend the previous commit) with the given message and return (success, details)."""
         temp_file = None
         try:
             extra_env = None
@@ -320,8 +324,13 @@ class GitService:
                 f.write(message)
                 temp_file = f.name
 
+            cmd = ["git", "commit"]
+            if amend:
+                cmd.append("--amend")
+            cmd.extend(["-F", temp_file])
+
             stdout, stderr, code = GitService.run_git_command(
-                ["git", "commit", "-F", temp_file],
+                cmd,
                 cwd=repo_path,
                 timeout=30,
                 env=extra_env,
@@ -342,10 +351,15 @@ class GitService:
 
     @staticmethod
     def commit_with_message(
-        message: str, repo_path: Optional[str] = None, commit_datetime: Optional[str] = None
+        message: str,
+        repo_path: Optional[str] = None,
+        commit_datetime: Optional[str] = None,
+        amend: bool = False,
     ) -> bool:
         """Commit with the given message."""
-        success, err = GitService.commit_with_message_detailed(message, repo_path, commit_datetime)
+        success, err = GitService.commit_with_message_detailed(
+            message, repo_path, commit_datetime, amend=amend
+        )
         if not success:
             print(f"❌ Commit failed: {err}")
         return success
@@ -465,6 +479,7 @@ class GitService:
             "unstaged_files": [],
             "untracked_files": [],
             "unpushed_count": 0,
+            "stash_count": 0,
             "error": "",
         }
         if not repo_path:
@@ -528,6 +543,7 @@ class GitService:
                 if y != " ":
                     summary["unstaged_files"].append({"status": y, "file": filename})
 
+        summary["stash_count"] = GitService.get_stash_count(root)
         return summary
 
     @staticmethod
@@ -759,6 +775,228 @@ class GitService:
         except Exception as e:
             return False, str(e)
 
+    @staticmethod
+    def create_branch(
+        repo_path: str, branch_name: str, checkout: bool = True
+    ) -> Tuple[bool, str]:
+        """Create a new local branch (and optionally check it out)."""
+        try:
+            name = (branch_name or "").strip()
+            if not name:
+                return False, "Branch name cannot be empty."
+            root = GitService.get_repository_root(repo_path)
+            if not root:
+                return False, "Not a valid git repository."
+            cmd = ["git", "checkout", "-b", name] if checkout else ["git", "branch", name]
+            stdout, stderr, code = GitService.run_git_command(cmd, cwd=root, timeout=30)
+            msg = (stderr or stdout or "").strip()
+            if code == 0:
+                return True, msg or f"Created branch '{name}'."
+            return False, msg or f"Failed to create branch '{name}'."
+        except Exception as e:
+            return False, str(e)
+
+    @staticmethod
+    def get_commit_history(repo_path: Optional[str] = None, limit: int = 50) -> List[Dict]:
+        """Return recent commit entries for the repository."""
+        try:
+            root = GitService.get_repository_root(repo_path)
+            if not root:
+                return []
+            stdout, _, code = GitService.run_git_command(
+                [
+                    "git",
+                    "log",
+                    f"-n{limit}",
+                    "--date=short",
+                    "--pretty=format:%H%x1f%h%x1f%an%x1f%ad%x1f%s",
+                ],
+                cwd=root,
+                timeout=20,
+            )
+            if code != 0 or not stdout.strip():
+                return []
+            commits: List[Dict] = []
+            for line in stdout.splitlines():
+                parts = line.split("\x1f")
+                if len(parts) == 5:
+                    commits.append(
+                        {
+                            "hash": parts[0],
+                            "short_hash": parts[1],
+                            "author": parts[2],
+                            "date": parts[3],
+                            "subject": parts[4],
+                        }
+                    )
+            return commits
+        except Exception:
+            return []
+
+    @staticmethod
+    def get_commit_details(repo_path: str, commit_hash: str) -> str:
+        """Return stats and unified patch details for a specific commit."""
+        try:
+            root = GitService.get_repository_root(repo_path)
+            if not root or not commit_hash:
+                return ""
+            stdout, stderr, code = GitService.run_git_command(
+                ["git", "show", "--stat", "--patch", commit_hash],
+                cwd=root,
+                timeout=30,
+            )
+            if code == 0:
+                return stdout
+            return (stderr or stdout or "Failed to load commit details.").strip()
+        except Exception as e:
+            return str(e)
+
+    @staticmethod
+    def get_last_commit_message(repo_path: Optional[str] = None) -> str:
+        """Return the full commit message of HEAD."""
+        try:
+            root = GitService.get_repository_root(repo_path)
+            if not root:
+                return ""
+            stdout, _, code = GitService.run_git_command(
+                ["git", "log", "-1", "--pretty=%B"],
+                cwd=root,
+            )
+            return stdout.strip() if code == 0 else ""
+        except Exception:
+            return ""
+
+    @staticmethod
+    def undo_last_commit(repo_path: Optional[str] = None) -> Tuple[bool, str, str]:
+        """Soft-reset HEAD~1, keeping changes staged. Returns (ok, message, last_commit_msg)."""
+        try:
+            root = GitService.get_repository_root(repo_path)
+            if not root:
+                return False, "Not a valid git repository.", ""
+            last_msg = GitService.get_last_commit_message(root)
+            stdout, stderr, code = GitService.run_git_command(
+                ["git", "reset", "--soft", "HEAD~1"],
+                cwd=root,
+                timeout=30,
+            )
+            if code == 0:
+                return True, "Undid last commit (changes returned to staged).", last_msg
+            return False, (stderr or stdout or "Failed to undo last commit.").strip(), ""
+        except Exception as e:
+            return False, str(e), ""
+
+    @staticmethod
+    def discard_file_changes(file_path: str, repo_path: Optional[str] = None) -> Tuple[bool, str]:
+        """Discard uncommitted working tree/index changes for a single file (or remove untracked)."""
+        try:
+            root = GitService.get_repository_root(repo_path)
+            if not root:
+                return False, "Not a valid git repository."
+
+            # Unstage first so modified/newly-staged files reset cleanly before checkout/cleanup
+            GitService.unstage_single_file(file_path, root)
+            status_out, _, _ = GitService.run_git_command(
+                ["git", "status", "--porcelain=v1", "--", file_path],
+                cwd=root,
+            )
+            if any(line.startswith("??") for line in status_out.splitlines()):
+                _, _, clean_code = GitService.run_git_command(
+                    ["git", "clean", "-fd", "--", file_path], cwd=root
+                )
+                target = (Path(root) / file_path).resolve()
+                root_resolved = Path(root).resolve()
+                if clean_code != 0 and target.is_relative_to(root_resolved) and target.exists():
+                    if target.is_dir():
+                        shutil.rmtree(target)
+                    else:
+                        target.unlink(missing_ok=True)
+                return True, f"Removed untracked file '{file_path}'."
+
+            stdout, stderr, code = GitService.run_git_command(
+                ["git", "checkout", "--", file_path],
+                cwd=root,
+                timeout=30,
+            )
+            if code == 0:
+                return True, f"Discarded changes in '{file_path}'."
+            return False, (stderr or stdout or "Failed to discard file changes.").strip()
+        except Exception as e:
+            return False, str(e)
+
+    @staticmethod
+    def discard_all_changes(repo_path: Optional[str] = None) -> Tuple[bool, str]:
+        """Discard all tracked and untracked uncommitted changes in the repository."""
+        try:
+            root = GitService.get_repository_root(repo_path)
+            if not root:
+                return False, "Not a valid git repository."
+            stdout, stderr, code = GitService.run_git_command(
+                ["git", "reset", "--hard", "HEAD"], cwd=root, timeout=30
+            )
+            if code != 0:
+                return False, (stderr or stdout or "Failed to discard changes.").strip()
+            GitService.run_git_command(["git", "clean", "-fd"], cwd=root, timeout=30)
+            return True, "All uncommitted changes discarded."
+        except Exception as e:
+            return False, str(e)
+
+    @staticmethod
+    def get_stash_count(repo_path: Optional[str] = None) -> int:
+        """Return number of entries in `git stash list`."""
+        try:
+            root = GitService.get_repository_root(repo_path)
+            if not root:
+                return 0
+            stdout, _, code = GitService.run_git_command(["git", "stash", "list"], cwd=root)
+            if code != 0:
+                return 0
+            return len([line for line in stdout.splitlines() if line.strip()])
+        except Exception:
+            return 0
+
+    @staticmethod
+    def stash_changes(
+        repo_path: Optional[str] = None,
+        message: Optional[str] = None,
+        include_untracked: bool = True,
+    ) -> Tuple[bool, str]:
+        """Save local uncommitted changes to the stash."""
+        try:
+            root = GitService.get_repository_root(repo_path)
+            if not root:
+                return False, "Not a valid git repository."
+            cmd = ["git", "stash", "push"]
+            if include_untracked:
+                cmd.append("-u")
+            if message:
+                cmd.extend(["-m", message])
+            stdout, stderr, code = GitService.run_git_command(cmd, cwd=root, timeout=30)
+            out = (stdout or stderr or "").strip()
+            if "no local changes to save" in out.lower():
+                return False, "No local changes to stash."
+            if code == 0:
+                return True, out or "Changes stashed successfully."
+            return False, out or "Failed to stash changes."
+        except Exception as e:
+            return False, str(e)
+
+    @staticmethod
+    def pop_stash(repo_path: Optional[str] = None) -> Tuple[bool, str]:
+        """Apply and remove the latest stash entry."""
+        try:
+            root = GitService.get_repository_root(repo_path)
+            if not root:
+                return False, "Not a valid git repository."
+            stdout, stderr, code = GitService.run_git_command(
+                ["git", "stash", "pop"], cwd=root, timeout=30
+            )
+            out = (stdout or stderr or "").strip()
+            if code == 0:
+                return True, out or "Restored stashed changes."
+            return False, out or "Failed to restore stash."
+        except Exception as e:
+            return False, str(e)
+
 
 def get_repo_info(repo_path: str) -> Dict:
     return GitService.get_repo_info(repo_path)
@@ -797,9 +1035,12 @@ def unstage_all_changes(repo_path: Optional[str] = None) -> bool:
 
 
 def commit_with_message(
-    message: str, repo_path: Optional[str] = None, commit_datetime: Optional[str] = None
+    message: str,
+    repo_path: Optional[str] = None,
+    commit_datetime: Optional[str] = None,
+    amend: bool = False,
 ) -> bool:
-    return GitService.commit_with_message(message, repo_path, commit_datetime)
+    return GitService.commit_with_message(message, repo_path, commit_datetime, amend=amend)
 
 
 def pull_commits(
